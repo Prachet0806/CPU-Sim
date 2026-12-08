@@ -11,10 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    default_exe = ROOT / "build" / ("Release/cpu-sim.exe" if sys.platform == "win32" else "cpu-sim")
-    parser.add_argument("--exe", type=Path, default=default_exe, help="simulator executable")
+    default_exe = (
+        ROOT
+        / "build"
+        / ("Release/cpu-sim.exe" if sys.platform == "win32" else "cpu-sim")
+    )
+    parser.add_argument(
+        "--exe", type=Path, default=default_exe, help="simulator executable"
+    )
     parser.add_argument("--output", type=Path, default=ROOT / "sensitivity_curve.png")
-    parser.add_argument("--no-plot", action="store_true", help="run the sweep without Matplotlib")
+    parser.add_argument(
+        "--no-plot", action="store_true", help="run the sweep without Matplotlib"
+    )
     args = parser.parse_args()
 
     if not args.exe.is_file():

@@ -1,0 +1,1 @@
+{"workload":"matmul","matmul_n":1,"max_instructions":1,"max_pipeline_cycles":8,"cache_miss_latency":4294967295,"json_output":true}

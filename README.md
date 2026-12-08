@@ -77,7 +77,7 @@ in the same cycle. These counters are not additive components of `total_cycles`.
 * Configurable: size, line size, associativity, hit/miss latency
 * Implements:
   * **Bitwise address decoding** (tag / index / offset)
-  * **LRU replacement policy** with global timestamp
+  * **LRU replacement policy** with bounded per-set recency ranks
   * **Deterministic behavior** for reproducible experiments
 * Enables sensitivity analysis to visualize:
   * Temporal locality
@@ -176,6 +176,9 @@ ctest --test-dir build --output-on-failure -C Release
 # Run with superscalar (2-issue) and progress reporting
 ./build/Release/cpu-sim.exe --cache-size 32768 --issue-width 2 --progress
 
+# Stop admission after 100,000 instructions; fail if draining takes over 50 million pipeline cycles
+./build/Release/cpu-sim.exe --matmul-n 8192 --max-instructions 100000 --max-pipeline-cycles 50000000 --json
+
 # Load configuration from JSON file
 ./build/Release/cpu-sim.exe --config tests/conv1d_config.json
 ```
@@ -198,6 +201,8 @@ ctest --test-dir build --output-on-failure -C Release
 | `--conv1d-len <n>` | Input length (1-67108864) | 1000 |
 | `--conv1d-kernel <n>` | Kernel size (1 to input length) | 3 |
 | `--branch-count <n>` | Branches in branch workload | 1000 |
+| `--max-instructions <n>` | Maximum instructions admitted; pipeline drains afterward | unlimited |
+| `--max-pipeline-cycles <n>` | Maximum pipeline steps; exceeding it fails the run | unlimited |
 | `--json` | JSON output | false |
 | `--progress` | Show progress | false |
 | `--progress-interval <n>` | Progress report interval | 1000000 |
@@ -208,11 +213,26 @@ ctest --test-dir build --output-on-failure -C Release
 The config file is a flat JSON object. It accepts CLI-style names such as
 `cache_size` and `issue_width`, and result-style aliases such as
 `l1_cache_size` and `pipeline_issue_width`. Use `workload` or `workload_type`
-with `matmul`, `conv1d`, or `branch`. Invalid, duplicate, or unknown fields
-cause an error. See `tests/conv1d_config.json` for an example.
+with `matmul`, `conv1d`, or `branch`. It also accepts `max_instructions` and
+`max_pipeline_cycles`.
+Configuration files are limited to 1 MiB. Invalid, duplicate, or unknown
+fields cause an error. See `tests/conv1d_config.json` for an example.
 
 The `--json` result also contains measured fields such as `total_cycles` and
-`cache_misses`; it is a result document, not a configuration file.
+`cache_misses`; it is a result document, not a configuration file. Its `ipc`
+field is **effective IPC**: branch penalties increase the reported cycle
+denominator without delaying pipeline instructions. The `ipc_model` field
+records this convention. `truncated: true` means the instruction budget
+stopped admission before the workload ended.
+
+Large accepted inputs can take a long time despite constant-memory streaming.
+For example, `--matmul-n 8192` generates 1,649,401,659,392 instructions.
+Use `--max-instructions` to cap admission and `--max-pipeline-cycles` to cap
+pipeline work, including time spent draining a high-latency instruction. The
+cycle limit counts calls to the pipeline, not abstract branch penalty cycles.
+Reaching it exits with an error and produces no result JSON; increase the limit
+and rerun if needed. Results from an instruction-truncated successful run
+describe only the admitted prefix.
 
 ---
 
@@ -232,6 +252,11 @@ A self-contained test runner validates architectural invariants:
 * Two independent misses cannot overlap, including the first miss's completion cycle
 * Hit and miss latency boundaries, sustained issue-width throughput, repeated runs, and branch penalties are checked
 * Invalid configuration values fail in Release builds
+* Malformed and oversized JSON configurations are rejected
+* A high-latency load stops promptly at the configured pipeline-cycle limit
+
+Tests are built by default. Set `-DBUILD_TESTS=OFF` only when deliberately
+building without the regression suite.
 
 `Simulator::run()` requires an empty pipeline, returns fresh statistics for
 each invocation, and drains the pipeline before returning. A reused cache
@@ -240,6 +265,9 @@ state. Reset a workload explicitly to replay it. `Pipeline::flush()` manually
 discards in-flight instructions and clears an outstanding memory access. It
 does not reset lifetime stall-event counters or the cache and predictor. Branch
 mispredictions never call `flush()`.
+If the C++ API throws because its pipeline-cycle limit was reached, in-flight
+instructions remain in the pipeline. Call `Pipeline::flush()` and reset the
+workload before retrying.
 
 Run with: `cmake -B build -DBUILD_TESTS=ON && cmake --build build --config Release && ctest --test-dir build --output-on-failure -C Release`
 

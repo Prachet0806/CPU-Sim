@@ -23,7 +23,7 @@ struct CacheConfig
  * @brief Set-associative cache simulator with LRU replacement.
  *
  * Models a blocking L1 cache with configurable size, line size, and associativity.
- * Uses bitwise address decoding (tag/index/offset) and LRU replacement policy.
+ * Uses bitwise address decoding (tag/index/offset) and per-set LRU ages.
  * Provides deterministic behavior for architectural exploration.
  */
 class Cache : public CacheInterface
@@ -59,12 +59,11 @@ class Cache : public CacheInterface
 
   private:
     CacheConfig config_;
-    std::vector<uint64_t> tags_;         ///< Tag array (one per cache line)
-    std::vector<bool> valid_bits_;       ///< Valid bit array
-    std::vector<uint64_t> lru_counters_; ///< LRU timestamp per line
+    std::vector<uint64_t> tags_;     ///< Tag array (one per cache line)
+    std::vector<bool> valid_bits_;   ///< Valid bit array
+    std::vector<uint32_t> lru_ages_; ///< Per-set recency rank, bounded by associativity
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
-    uint64_t global_lru_counter_ = 0; ///< Global timestamp for LRU (64-bit to avoid wrap)
 };
 
 } // namespace arch
