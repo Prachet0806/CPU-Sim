@@ -59,6 +59,16 @@ class Simulator
     SimStats run(workload::Workload& workload, uint64_t max_instructions);
 
     /**
+     * @brief Run with instruction admission and pipeline-cycle limits.
+     * @param workload Workload providing instruction stream
+     * @param max_instructions Maximum instructions to admit
+     * @param max_pipeline_cycles Maximum calls to Pipeline::cycle(); abstract branch penalties do not count
+     * @throws std::runtime_error if the cycle limit is reached before completion
+     * @note On a limit error, flush the pipeline and reset the workload before retrying.
+     */
+    SimStats run(workload::Workload& workload, uint64_t max_instructions, uint64_t max_pipeline_cycles);
+
+    /**
      * @brief Set progress callback for long-running simulations.
      * @param cb Callback function (instructions_processed, cycles)
      * @param interval Report interval in instructions

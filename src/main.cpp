@@ -3,12 +3,11 @@
 #include <cstdlib>
 #include <string>
 #include <fstream>
-#include <sstream>
 #include <vector>
 #include <algorithm>
 #include <cmath>
-#include <cctype>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 
@@ -46,6 +45,8 @@ struct SimConfig
     uint32_t conv1d_input_len = 1000;
     uint32_t conv1d_kernel_size = 3;
     uint32_t branch_count = 1000;
+    uint64_t max_instructions = std::numeric_limits<uint64_t>::max();
+    uint64_t max_pipeline_cycles = std::numeric_limits<uint64_t>::max();
 
     // Output config
     bool json_output = false;
@@ -76,6 +77,8 @@ void print_usage(const char* prog_name)
     std::cout << "  --conv1d-len <n>            Input length for Conv1D (default: 1000)\n";
     std::cout << "  --conv1d-kernel <n>         Kernel size for Conv1D (default: 3)\n\n";
     std::cout << "  --branch-count <n>          Branches in branch workload (default: 1000)\n";
+    std::cout << "  --max-instructions <n>      Stop after admitting n instructions (default: unlimited)\n";
+    std::cout << "  --max-pipeline-cycles <n>   Fail after n pipeline cycles (default: unlimited)\n";
     std::cout << "Output Options:\n";
     std::cout << "  --json                      Output results as JSON\n";
     std::cout << "  --progress                  Show progress during simulation\n";
@@ -101,6 +104,25 @@ bool parse_uint(const std::string& str, uint32_t& out)
         if (pos != str.size() || val > std::numeric_limits<uint32_t>::max())
             return false;
         out = static_cast<uint32_t>(val);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool parse_uint64(const std::string& str, uint64_t& out)
+{
+    if (str.empty() || str[0] == '-')
+        return false;
+    try
+    {
+        size_t pos;
+        const unsigned long long value = std::stoull(str, &pos);
+        if (pos != str.size())
+            return false;
+        out = static_cast<uint64_t>(value);
         return true;
     }
     catch (...)
@@ -192,7 +214,8 @@ class ConfigJsonParser
 
     void skip_space()
     {
-        while (position_ < source_.size() && std::isspace(static_cast<unsigned char>(source_[position_])) != 0)
+        while (position_ < source_.size() && (source_[position_] == ' ' || source_[position_] == '\t' ||
+                                              source_[position_] == '\n' || source_[position_] == '\r'))
             ++position_;
     }
     char peek() const { return position_ < source_.size() ? source_[position_] : '\0'; }
@@ -255,6 +278,49 @@ class ConfigJsonParser
         return true;
     }
 
+    bool append_raw_utf8(std::string& out, unsigned char first)
+    {
+        uint32_t codepoint = 0;
+        uint32_t minimum = 0;
+        size_t continuation_count = 0;
+        if (first >= 0xc2 && first <= 0xdf)
+        {
+            codepoint = first & 0x1f;
+            minimum = 0x80;
+            continuation_count = 1;
+        }
+        else if (first >= 0xe0 && first <= 0xef)
+        {
+            codepoint = first & 0x0f;
+            minimum = 0x800;
+            continuation_count = 2;
+        }
+        else if (first >= 0xf0 && first <= 0xf4)
+        {
+            codepoint = first & 0x07;
+            minimum = 0x10000;
+            continuation_count = 3;
+        }
+        else
+        {
+            return false;
+        }
+        if (source_.size() - position_ < continuation_count)
+            return false;
+        const size_t start = position_ - 1;
+        for (size_t i = 0; i < continuation_count; ++i)
+        {
+            const unsigned char next = static_cast<unsigned char>(source_[position_++]);
+            if ((next & 0xc0) != 0x80)
+                return false;
+            codepoint = (codepoint << 6) | (next & 0x3f);
+        }
+        if (codepoint < minimum || (codepoint >= 0xd800 && codepoint <= 0xdfff) || codepoint > 0x10ffff)
+            return false;
+        out.append(source_, start, continuation_count + 1);
+        return true;
+    }
+
     bool parse_string(std::string& out)
     {
         if (!take('"'))
@@ -268,7 +334,10 @@ class ConfigJsonParser
                 return false;
             if (ch != '\\')
             {
-                out.push_back(static_cast<char>(ch));
+                if (ch < 0x80)
+                    out.push_back(static_cast<char>(ch));
+                else if (!append_raw_utf8(out, ch))
+                    return false;
                 continue;
             }
             if (position_ == source_.size())
@@ -367,16 +436,27 @@ class ConfigJsonParser
 
 bool load_config_file(const std::string& filename, SimConfig& config)
 {
-    std::ifstream file(filename);
+    std::ifstream file(filename, std::ios::binary | std::ios::ate);
     if (!file)
     {
         std::cerr << "Error: Cannot open config file: " << filename << "\n";
         return false;
     }
-    std::stringstream buffer;
-    buffer << file.rdbuf();
+    constexpr std::streamoff max_config_bytes = 1024 * 1024;
+    const std::streamoff byte_count = file.tellg();
+    if (byte_count < 0 || byte_count > max_config_bytes)
+    {
+        std::cerr << "Error: Configuration file exceeds 1 MiB or cannot be sized\n";
+        return false;
+    }
+    file.seekg(0, std::ios::beg);
+    std::string content(static_cast<size_t>(byte_count), '\0');
+    if (!file.read(content.data(), static_cast<std::streamsize>(byte_count)))
+    {
+        std::cerr << "Error: Cannot read config file: " << filename << "\n";
+        return false;
+    }
     std::map<std::string, JsonScalar> values;
-    const std::string content = buffer.str();
     ConfigJsonParser parser(content);
     if (!parser.parse(values))
     {
@@ -432,6 +512,10 @@ bool load_config_file(const std::string& filename, SimConfig& config)
             valid = number && parse_uint(value.value, config.conv1d_kernel_size);
         else if (key == "branch_count")
             valid = number && parse_uint(value.value, config.branch_count);
+        else if (key == "max_instructions")
+            valid = number && parse_uint64(value.value, config.max_instructions);
+        else if (key == "max_pipeline_cycles")
+            valid = number && parse_uint64(value.value, config.max_pipeline_cycles);
         else if (key == "progress_interval")
         {
             uint32_t interval = 0;
@@ -474,7 +558,7 @@ bool load_config_file(const std::string& filename, SimConfig& config)
     return true;
 }
 
-void print_json_output(const SimConfig& config, const sim::SimStats& stats, double ipc)
+void print_json_output(const SimConfig& config, const sim::SimStats& stats, double ipc, bool truncated)
 {
     std::cout << "{\n";
     std::cout << "  \"workload\": \""
@@ -486,6 +570,14 @@ void print_json_output(const SimConfig& config, const sim::SimStats& stats, doub
     {
         std::cout << "  \"branch_count\": " << config.branch_count << ",\n";
     }
+    if (config.max_instructions != std::numeric_limits<uint64_t>::max())
+    {
+        std::cout << "  \"max_instructions\": " << config.max_instructions << ",\n";
+    }
+    if (config.max_pipeline_cycles != std::numeric_limits<uint64_t>::max())
+    {
+        std::cout << "  \"max_pipeline_cycles\": " << config.max_pipeline_cycles << ",\n";
+    }
     std::cout << "  \"l1_cache_size\": " << config.l1_size << ",\n";
     std::cout << "  \"l1_line_size\": " << config.l1_line_size << ",\n";
     std::cout << "  \"l1_associativity\": " << config.l1_associativity << ",\n";
@@ -496,8 +588,10 @@ void print_json_output(const SimConfig& config, const sim::SimStats& stats, doub
     std::cout << "  \"bp_accuracy\": " << config.bp_accuracy << ",\n";
     std::cout << "  \"bp_mispredict_penalty\": " << config.bp_mispredict_penalty << ",\n";
     std::cout << "  \"instructions_retired\": " << stats.instructions << ",\n";
+    std::cout << "  \"truncated\": " << (truncated ? "true" : "false") << ",\n";
     std::cout << "  \"total_cycles\": " << stats.cycles << ",\n";
     std::cout << "  \"ipc\": " << std::fixed << std::setprecision(2) << ipc << ",\n";
+    std::cout << "  \"ipc_model\": \"effective_with_abstract_branch_penalty\",\n";
     std::cout << "  \"cache_misses\": " << stats.cache_misses << ",\n";
     std::cout << "  \"cache_hits\": " << stats.cache_hits << ",\n";
     std::cout << "  \"cache_accesses\": " << stats.cache_accesses << ",\n";
@@ -667,6 +761,22 @@ int main(int argc, char* argv[])
                 return 1;
             }
         }
+        else if (arg == "--max-instructions")
+        {
+            if (i + 1 >= argc || !parse_uint64(argv[++i], config.max_instructions))
+            {
+                std::cerr << "Error: --max-instructions requires a non-negative integer\n";
+                return 1;
+            }
+        }
+        else if (arg == "--max-pipeline-cycles")
+        {
+            if (i + 1 >= argc || !parse_uint64(argv[++i], config.max_pipeline_cycles))
+            {
+                std::cerr << "Error: --max-pipeline-cycles requires a non-negative integer\n";
+                return 1;
+            }
+        }
         else if (arg == "--json")
         {
             config.json_output = true;
@@ -811,14 +921,24 @@ int main(int argc, char* argv[])
         simulator.set_progress_callback(progress_callback, config.progress_interval);
     }
 
-    auto stats = simulator.run(workload);
+    sim::SimStats stats;
+    try
+    {
+        stats = simulator.run(workload, config.max_instructions, config.max_pipeline_cycles);
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "Error: " << error.what() << "\n";
+        return 1;
+    }
+    const bool truncated = workload.has_next();
 
     // Report results
     double ipc = stats.cycles > 0 ? static_cast<double>(stats.instructions) / static_cast<double>(stats.cycles) : 0.0;
 
     if (config.json_output)
     {
-        print_json_output(config, stats, ipc);
+        print_json_output(config, stats, ipc, truncated);
     }
     else
     {
@@ -850,8 +970,17 @@ int main(int argc, char* argv[])
         std::cout << "BP Mispredict Penalty:" << config.bp_mispredict_penalty << " cycles\n";
         std::cout << "--------------------------------\n";
         std::cout << "Instructions Retired: " << stats.instructions << "\n";
+        std::cout << "Truncated:           " << (truncated ? "Yes" : "No") << "\n";
         std::cout << "Total Cycles:         " << stats.cycles << "\n";
-        std::cout << "IPC:                  " << std::fixed << std::setprecision(2) << ipc << "\n";
+        std::cout << "Effective IPC:        " << std::fixed << std::setprecision(2) << ipc << "\n";
+        if (config.max_instructions != std::numeric_limits<uint64_t>::max())
+        {
+            std::cout << "Instruction Limit:    " << config.max_instructions << "\n";
+        }
+        if (config.max_pipeline_cycles != std::numeric_limits<uint64_t>::max())
+        {
+            std::cout << "Pipeline Cycle Limit: " << config.max_pipeline_cycles << "\n";
+        }
         std::cout << "--------------------------------\n";
         std::cout << "Cache Accesses:       " << stats.cache_accesses << "\n";
         std::cout << "Cache Hits:           " << stats.cache_hits << "\n";

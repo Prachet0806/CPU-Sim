@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Build options
-option(BUILD_TESTS "Build unit tests" OFF)
+option(BUILD_TESTS "Build unit tests" ON)
 
 # Interface target for strict warnings (applied only to project targets, not dependencies)
 add_library(project_warnings INTERFACE)
@@ -87,6 +87,40 @@ if(BUILD_TESTS)
         COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/tests/conv1d_config.json)
     set_tests_properties(integration_config PROPERTIES
         PASS_REGULAR_EXPRESSION "\"instructions_retired\": 24")
+    add_test(NAME integration_escaped_config
+        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_escaped_valid.json)
+    set_tests_properties(integration_escaped_config PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"instructions_retired\": 32")
+    add_test(NAME integration_instruction_budget
+        COMMAND cpu-sim --workload matmul --matmul-n 2 --max-instructions 3 --json)
+    set_tests_properties(integration_instruction_budget PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"truncated\": true")
+    add_test(NAME integration_budget_config
+        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_budget.json)
+    set_tests_properties(integration_budget_config PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"truncated\": true")
+    foreach(case bad_escape bad_surrogate truncated duplicate)
+        add_test(NAME reject_config_${case}
+            COMMAND ${CMAKE_COMMAND}
+                -DCPU_SIM_EXE=$<TARGET_FILE:cpu-sim>
+                -DTEST_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/config_${case}.json
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rejected_config.cmake)
+    endforeach()
+    add_test(NAME reject_pipeline_cycle_limit
+        COMMAND ${CMAKE_COMMAND}
+            -DCPU_SIM_EXE=$<TARGET_FILE:cpu-sim>
+            -DTEST_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/config_pipeline_cycle_limit.json
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_pipeline_cycle_limit.cmake)
+    add_test(NAME reject_large_config
+        COMMAND ${CMAKE_COMMAND}
+            -DCPU_SIM_EXE=$<TARGET_FILE:cpu-sim>
+            -DTEST_CONFIG_PATH=${CMAKE_CURRENT_BINARY_DIR}/large_config.json
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/reject_large_config.cmake)
+    add_test(NAME unicode_config_cases
+        COMMAND ${CMAKE_COMMAND}
+            -DCPU_SIM_EXE=$<TARGET_FILE:cpu-sim>
+            -DTEST_CONFIG_PATH=${CMAKE_CURRENT_BINARY_DIR}/unicode_config.json
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_unicode_config.cmake)
     add_test(NAME reject_invalid_config
         COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/tests/invalid_config.json)
     set_tests_properties(reject_invalid_config PROPERTIES WILL_FAIL TRUE)
@@ -98,6 +132,8 @@ if(BUILD_TESTS)
     set_tests_properties(reject_conv_kernel PROPERTIES WILL_FAIL TRUE)
     add_test(NAME reject_zero_progress COMMAND cpu-sim --progress --progress-interval 0)
     set_tests_properties(reject_zero_progress PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME reject_negative_budget COMMAND cpu-sim --max-instructions -1)
+    set_tests_properties(reject_negative_budget PROPERTIES WILL_FAIL TRUE)
     add_test(NAME reject_overflowing_cache_geometry
         COMMAND cpu-sim --cache-size 128 --cache-line-size 2147483648 --cache-assoc 2)
     set_tests_properties(reject_overflowing_cache_geometry PROPERTIES WILL_FAIL TRUE)

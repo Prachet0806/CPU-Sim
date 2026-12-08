@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -86,6 +87,13 @@ void test_cache()
     CHECK(cache.access(0x1000) == 10);
     CHECK(cache.access(0) == 10);
     CHECK(cache.get_accesses() == 4);
+    arch::Cache associative({128, 64, 2, 1, 10});
+    CHECK(associative.access(0) == 10);
+    CHECK(associative.access(64) == 10);
+    CHECK(associative.access(0) == 1);
+    CHECK(associative.access(128) == 10); // Evicts the older line at 64.
+    CHECK(associative.access(0) == 1);
+    CHECK(associative.access(64) == 10);
     bool rejected = false;
     try
     {
@@ -322,6 +330,57 @@ void test_instruction_conservation()
     }
 }
 
+void test_pipeline_cycle_limit()
+{
+    arch::Pipeline pipeline({5, 1});
+    arch::Cache cache({1024, 64, 1, 1, 1000000});
+    arch::BranchPredictor predictor({1.0f, 0});
+    sim::Simulator simulator(pipeline, cache, predictor);
+
+    SequenceWorkload load({{arch::InstrType::LOAD, 0, 0}});
+    bool limit_reached = false;
+    try
+    {
+        (void)simulator.run(load, 1, 8);
+    }
+    catch (const std::runtime_error& error)
+    {
+        limit_reached = std::string(error.what()).find("Pipeline cycle limit reached") == 0;
+    }
+    CHECK(limit_reached);
+    CHECK(!pipeline.empty());
+    pipeline.flush();
+
+    SequenceWorkload alu({{arch::InstrType::ALU, 0, 0}});
+    const auto exact = simulator.run(alu, 1, 5);
+    CHECK(exact.instructions == 1);
+    CHECK(exact.cycles == 5);
+    CHECK(pipeline.empty());
+
+    alu.reset();
+    limit_reached = false;
+    try
+    {
+        (void)simulator.run(alu, 1, 4);
+    }
+    catch (const std::runtime_error& error)
+    {
+        limit_reached = std::string(error.what()).find("Pipeline cycle limit reached") == 0;
+    }
+    CHECK(limit_reached);
+    pipeline.flush();
+    SequenceWorkload empty({});
+    CHECK(simulator.run(empty, 0, 0).cycles == 0);
+
+    arch::Pipeline branch_pipeline({5, 1});
+    arch::BranchPredictor branch_predictor({0.0f, 1000});
+    sim::Simulator branch_simulator(branch_pipeline, cache, branch_predictor);
+    SequenceWorkload branch({{arch::InstrType::BRANCH, 0, 0}});
+    const auto branch_stats = branch_simulator.run(branch, 1, 5);
+    CHECK(branch_stats.instructions == 1);
+    CHECK(branch_stats.cycles == 1005); // Abstract penalty does not consume pipeline cycles.
+}
+
 void test_branch_penalty_and_zero_penalty_stats()
 {
     for (uint32_t width : {1U, 2U, 4U})
@@ -341,6 +400,47 @@ void test_branch_penalty_and_zero_penalty_stats()
     const auto zero_stats = run_workload(zero, 2, true, 0);
     CHECK(zero_stats.branch_mispredicts == 3);
     CHECK(zero_stats.instructions == 6);
+
+    SequenceWorkload simultaneous(std::vector<arch::Instruction>(8, {arch::InstrType::BRANCH, 0, 0}));
+    const auto large = run_workload(simultaneous, 8, true, UINT32_MAX);
+    CHECK(large.instructions == 8);
+    CHECK(large.branch_mispredicts == 8);
+    CHECK(large.cycles == 5ULL + 8ULL * UINT32_MAX);
+}
+
+void test_branch_predictor_endpoints()
+{
+    arch::BranchPredictor never_correct({0.0f, 7});
+    arch::BranchPredictor always_correct({1.0f, 7});
+    for (uint64_t pc = 0; pc < 1000; ++pc)
+    {
+        CHECK(never_correct.predict(pc) == 7);
+        CHECK(never_correct.last_mispredicted());
+        CHECK(always_correct.predict(pc) == 0);
+        CHECK(!always_correct.last_mispredicted());
+    }
+    CHECK(never_correct.total_predictions() == 1000);
+    CHECK(never_correct.mispredictions() == 1000);
+    CHECK(always_correct.total_predictions() == 1000);
+    CHECK(always_correct.mispredictions() == 0);
+}
+
+void test_branch_workload_bounds()
+{
+    workload::BranchWorkload largest(UINT64_MAX / 2);
+    CHECK(largest.has_next());
+    CHECK(largest.next().type == arch::InstrType::ALU);
+    CHECK(largest.next().type == arch::InstrType::BRANCH);
+    bool rejected = false;
+    try
+    {
+        workload::BranchWorkload overflow(UINT64_MAX / 2 + 1);
+    }
+    catch (const std::invalid_argument&)
+    {
+        rejected = true;
+    }
+    CHECK(rejected);
 }
 
 void test_branch_penalty_preserves_pipeline()
@@ -488,7 +588,10 @@ int main()
     test_stall_statistics();
     test_stall_event_units_and_manual_flush();
     test_instruction_conservation();
+    test_pipeline_cycle_limit();
     test_branch_penalty_and_zero_penalty_stats();
+    test_branch_predictor_endpoints();
+    test_branch_workload_bounds();
     test_branch_penalty_preserves_pipeline();
     test_superscalar_throughput();
     test_repeated_simulator_runs();

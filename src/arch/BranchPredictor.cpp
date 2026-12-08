@@ -29,6 +29,16 @@ uint32_t BranchPredictor::predict(uint64_t pc)
     {
         return 0;
     }
+    if (config_.accuracy == 0.0f)
+    {
+        ++mispredictions_;
+        last_mispredicted_ = true;
+        return config_.mispredict_penalty_cycles;
+    }
+    if (config_.accuracy == 1.0f)
+    {
+        return 0;
+    }
     if (dist_(rng_) > config_.accuracy)
     {
         ++mispredictions_;

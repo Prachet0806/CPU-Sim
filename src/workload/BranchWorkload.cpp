@@ -1,13 +1,20 @@
 // src/workload/BranchWorkload.cpp
 #include "workload/BranchWorkload.h"
 #include <cstddef>
+#include <limits>
+#include <stdexcept>
 
 namespace workload
 {
 
 BranchWorkload::BranchWorkload(uint64_t branch_count)
-    : branch_count_(branch_count), total_instructions_(branch_count * 2), current_instruction_(0), branch_turn_(false)
+    : branch_count_(branch_count), total_instructions_(0), current_instruction_(0), branch_turn_(false)
 {
+    if (branch_count > std::numeric_limits<uint64_t>::max() / 2)
+    {
+        throw std::invalid_argument("Branch count exceeds representable instruction count");
+    }
+    total_instructions_ = branch_count * 2;
 }
 
 bool BranchWorkload::has_next() const { return current_instruction_ < total_instructions_; }

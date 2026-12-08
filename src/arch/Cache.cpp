@@ -38,7 +38,7 @@ Cache::Cache(const CacheConfig& cfg) : config_(cfg)
 
     tags_.resize(num_lines, 0);
     valid_bits_.resize(num_lines, false);
-    lru_counters_.resize(num_lines, 0);
+    lru_ages_.resize(num_lines, 0);
 }
 
 uint32_t Cache::access(uint64_t address)
@@ -60,7 +60,15 @@ uint32_t Cache::access(uint64_t address)
         if (valid_bits_[i] && tags_[i] == tag)
         {
             ++hits_;
-            lru_counters_[i] = ++global_lru_counter_;
+            const uint32_t previous_age = lru_ages_[i];
+            for (uint32_t line = start; line < end; ++line)
+            {
+                if (line != i && valid_bits_[line] && lru_ages_[line] < previous_age)
+                {
+                    ++lru_ages_[line];
+                }
+            }
+            lru_ages_[i] = 0;
             return config_.hit_latency;
         }
     }
@@ -68,7 +76,8 @@ uint32_t Cache::access(uint64_t address)
     // Miss: find victim using LRU policy
     ++misses_;
     uint32_t victim_idx = start;
-    uint64_t min_lru = lru_counters_[start];
+    uint32_t oldest_age = 0;
+    bool found_invalid = false;
 
     // Find the least recently used way in this set
     for (uint32_t i = start; i < end; ++i)
@@ -77,19 +86,28 @@ uint32_t Cache::access(uint64_t address)
         {
             // Prefer invalid lines (cold start)
             victim_idx = i;
+            found_invalid = true;
             break;
         }
-        if (lru_counters_[i] < min_lru)
+        if (lru_ages_[i] >= oldest_age)
         {
-            min_lru = lru_counters_[i];
+            oldest_age = lru_ages_[i];
             victim_idx = i;
+        }
+    }
+
+    for (uint32_t i = start; i < end; ++i)
+    {
+        if (i != victim_idx && valid_bits_[i] && (found_invalid || lru_ages_[i] < oldest_age))
+        {
+            ++lru_ages_[i];
         }
     }
 
     // Install new line
     tags_[victim_idx] = tag;
     valid_bits_[victim_idx] = true;
-    lru_counters_[victim_idx] = ++global_lru_counter_;
+    lru_ages_[victim_idx] = 0;
 
     return config_.miss_latency;
 }

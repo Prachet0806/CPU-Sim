@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace sim
@@ -31,6 +32,11 @@ SimStats Simulator::run(workload::Workload& workload) { return run(workload, UIN
 
 SimStats Simulator::run(workload::Workload& workload, uint64_t max_instructions)
 {
+    return run(workload, max_instructions, UINT64_MAX);
+}
+
+SimStats Simulator::run(workload::Workload& workload, uint64_t max_instructions, uint64_t max_pipeline_cycles)
+{
     if (!pipeline_.empty())
     {
         throw std::logic_error("Simulator run requires an empty pipeline");
@@ -43,6 +49,7 @@ SimStats Simulator::run(workload::Workload& workload, uint64_t max_instructions)
     const uint64_t initial_predictions = predictor_.total_predictions();
     const uint64_t initial_mispredictions = predictor_.mispredictions();
     uint64_t admitted = 0;
+    uint64_t pipeline_cycles = 0;
     next_progress_ = progress_interval_;
 
     // Attach the long-lived components only for this run.
@@ -65,6 +72,10 @@ SimStats Simulator::run(workload::Workload& workload, uint64_t max_instructions)
     // Streaming execution
     while ((workload.has_next() && admitted < max_instructions) || !pipeline_.empty())
     {
+        if (pipeline_cycles >= max_pipeline_cycles)
+        {
+            throw std::runtime_error("Pipeline cycle limit reached before simulation completed");
+        }
         const size_t available = pipeline_.available_fetch_slots();
         if (available != 0 && workload.has_next() && admitted < max_instructions)
         {
@@ -90,9 +101,19 @@ SimStats Simulator::run(workload::Workload& workload, uint64_t max_instructions)
 
         // Cycle the pipeline
         uint32_t retired = pipeline_.cycle();
-        stats.cycles++;
+        ++pipeline_cycles;
+        if (stats.cycles == std::numeric_limits<uint64_t>::max())
+        {
+            throw std::overflow_error("Simulation cycle count overflow");
+        }
+        ++stats.cycles;
         // Branch penalties affect the reported total, not in-flight instruction state.
-        stats.cycles += pipeline_.branch_penalty_cycles();
+        const uint64_t branch_penalty = pipeline_.branch_penalty_cycles();
+        if (branch_penalty > std::numeric_limits<uint64_t>::max() - stats.cycles)
+        {
+            throw std::overflow_error("Simulation cycle count overflow");
+        }
+        stats.cycles += branch_penalty;
         stats.instructions += retired;
         if (progress_callback_ && stats.instructions >= next_progress_)
         {
