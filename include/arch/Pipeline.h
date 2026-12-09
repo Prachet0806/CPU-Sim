@@ -17,6 +17,19 @@ struct PipelineConfig
 {
     uint32_t stages = 5;      ///< Number of pipeline stages (default 5: F, D, E, M, W)
     uint32_t issue_width = 1; ///< Instructions issued per cycle (superscalar)
+    bool front_end_flush = false;
+};
+
+struct BranchDirection
+{
+    bool taken;
+    size_t index;
+};
+
+struct BranchResolution
+{
+    bool mispredicted;
+    uint32_t penalty;
 };
 
 /**
@@ -36,7 +49,7 @@ enum class PipelineStage : uint32_t
  */
 struct PipelineInstruction
 {
-    Instruction instr;                  ///< The instruction being executed
+    Instruction instr{};                ///< The instruction being executed
     uint64_t pc = 0;                    ///< Program counter for branch prediction
     uint64_t sequence = 0;              ///< Admission order for in-order progress
     bool valid = false;                 ///< Whether this slot holds a valid instruction
@@ -45,6 +58,7 @@ struct PipelineInstruction
     uint32_t memory_latency = 0;        ///< Latency from cache access
     uint32_t branch_penalty_cycles = 0; ///< Abstract cycle penalty for a mispredicted branch
     bool branch_penalty_applied = false;
+    std::optional<BranchDirection> branch_direction;
 };
 
 /**
@@ -60,8 +74,6 @@ class CacheInterface
      * @return Positive latency in cycles, including the access-start cycle
      */
     virtual uint32_t access(uint64_t address) = 0;
-    virtual uint32_t hit_latency() const = 0;
-    virtual uint32_t miss_latency() const = 0;
 };
 
 /**
@@ -77,10 +89,16 @@ class BranchPredictorInterface
      * @return Penalty cycles (0 if predicted correctly, mispredict_penalty if mispredicted)
      */
     virtual uint32_t predict(uint64_t pc) = 0;
+    virtual std::optional<BranchDirection> predict_direction(uint64_t) const { return std::nullopt; }
+    virtual BranchResolution resolve(uint64_t pc, bool, std::optional<BranchDirection>)
+    {
+        const auto penalty = predict(pc);
+        return {penalty != 0, penalty};
+    }
 };
 
 /**
- * @brief In-order pipeline simulator with configurable stages and issue width.
+ * @brief Five-stage in-order pipeline simulator with configurable issue width.
  *
  * Models a classic 5-stage pipeline (Fetch, Decode, Execute, Memory, Writeback)
  * with support for superscalar execution, data hazard detection (RAW),
@@ -102,12 +120,6 @@ class Pipeline
     Pipeline& operator=(Pipeline&&) = delete;
 
     /**
-     * @brief Check if pipeline can accept new instructions in fetch stage.
-     * @return true if fetch stage has free slots
-     */
-    bool can_accept() const;
-
-    /**
      * @brief Push new instructions into fetch stage.
      * @param instrs Vector of instructions to push (up to issue_width)
      * @param pcs Corresponding program counters for branch prediction
@@ -124,20 +136,13 @@ class Pipeline
     /**
      * @brief Manually discard all in-flight instructions.
      *
-     * Branch mispredictions do not call this method. Lifetime stall-event
-     * counters, cache state, and predictor state are not reset.
+     * Preserves lifetime stall-event counters, cache contents, and predictor state.
      */
     void flush();
 
     /**
-     * @brief Get pipeline depth.
-     * @return Number of stages
-     */
-    uint32_t depth() const { return config_.stages; }
-
-    /**
      * @brief Check if pipeline is empty.
-     * @return true if no valid instructions in pipeline
+     * @return true if no instructions remain in flight or queued for replay
      */
     bool empty() const;
 
@@ -146,9 +151,6 @@ class Pipeline
      * @return Penalty cycles to add to the reported total (0 if none)
      */
     uint64_t branch_penalty_cycles() const { return branch_penalty_cycles_; }
-
-    /** @brief Legacy name for branch_penalty_cycles(); no pipeline flush occurs. */
-    uint64_t flush_penalty_cycles() const { return branch_penalty_cycles(); }
 
     /**
      * @brief Get accumulated RAW hazard instruction-cycle stall events.
@@ -169,7 +171,7 @@ class Pipeline
     void set_cache_interface(CacheInterface* cache) { cache_ = cache; }
 
     /**
-     * @brief Set branch predictor interface for fetch stage.
+     * @brief Set branch predictor interface for Fetch prediction and Execute resolution.
      * @param bp Pointer to branch predictor interface implementation
      */
     void set_branch_predictor_interface(BranchPredictorInterface* bp) { branch_predictor_ = bp; }
@@ -189,7 +191,12 @@ class Pipeline
     uint64_t next_sequence_ = 0;
     uint64_t next_retire_sequence_ = 0;
     std::optional<uint64_t> active_memory_sequence_; ///< The sole outstanding blocking-cache access
+    std::vector<PipelineInstruction> replay_;
+    uint32_t fetch_recovery_cycles_ = 0;
 
+    void start_fetch(PipelineInstruction& entry);
+    void fetch_replay();
+    void squash_younger(uint64_t sequence);
     bool advance_instruction(size_t stage_idx, size_t issue_slot);
     bool has_older_at_or_before(size_t stage_idx, uint64_t sequence) const;
     bool has_older_store(uint64_t sequence, uint64_t address) const;

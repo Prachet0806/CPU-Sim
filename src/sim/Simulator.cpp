@@ -88,7 +88,7 @@ SimStats Simulator::run(workload::Workload& workload, uint64_t max_instructions,
             for (size_t i = 0; i < count && workload.has_next(); ++i)
             {
                 instrs.push_back(workload.next());
-                pcs.push_back(pc);
+                pcs.push_back(instrs.back().branch_pc.value_or(pc));
                 pc += pc_increment;
             }
             const size_t accepted = pipeline_.push_instructions(instrs, pcs);
@@ -107,7 +107,7 @@ SimStats Simulator::run(workload::Workload& workload, uint64_t max_instructions,
             throw std::overflow_error("Simulation cycle count overflow");
         }
         ++stats.cycles;
-        // Branch penalties affect the reported total, not in-flight instruction state.
+        // The pipeline supplies an extra cycle count only in abstract penalty mode.
         const uint64_t branch_penalty = pipeline_.branch_penalty_cycles();
         if (branch_penalty > std::numeric_limits<uint64_t>::max() - stats.cycles)
         {
@@ -128,6 +128,10 @@ SimStats Simulator::run(workload::Workload& workload, uint64_t max_instructions,
     stats.cache_accesses = stats.cache_hits + stats.cache_misses;
     stats.branch_predictions = predictor_.total_predictions() - initial_predictions;
     stats.branch_mispredicts = predictor_.mispredictions() - initial_mispredictions;
+    // A trace ends at retirement of its last instruction. Clear any remaining
+    // Fetch recovery so an independent run starts with an available front end.
+    if (pipeline_.config().front_end_flush)
+        pipeline_.flush();
     return stats;
 }
 

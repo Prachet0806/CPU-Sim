@@ -2,7 +2,6 @@
 #pragma once
 #include "Workload.h"
 #include <cstdint>
-#include <vector>
 
 namespace workload
 {
@@ -36,11 +35,7 @@ class Conv1DWorkload : public Workload
     arch::Instruction next() const override;
     void reset() override;
 
-    // Legacy interface
-    std::vector<arch::Instruction> instructions() const override;
-
   private:
-    uint32_t input_len_;
     uint32_t kernel_size_;
     uint32_t output_len_;
     uint64_t total_instructions_;
@@ -53,9 +48,6 @@ class Conv1DWorkload : public Workload
     static constexpr uint64_t KERNEL_BASE = 0x50000000;
     static constexpr uint64_t OUTPUT_BASE = 0x60000000;
     static constexpr uint32_t ELEM_SIZE = 4;
-
-    mutable std::vector<arch::Instruction> cached_instructions_;
-    mutable bool cache_valid_ = false;
 
     void advance_state() const;
 };

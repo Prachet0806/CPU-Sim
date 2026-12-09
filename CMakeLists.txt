@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Build options
 option(BUILD_TESTS "Build unit tests" ON)
+option(BUILD_FUZZER "Build the config parser libFuzzer target" OFF)
 
 # Interface target for strict warnings (applied only to project targets, not dependencies)
 add_library(project_warnings INTERFACE)
@@ -40,6 +41,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 # Source files
 set(SIM_SOURCES
     src/main.cpp
+    src/config/Cli.cpp
+    src/config/ConfigJson.cpp
+    src/config/BranchOptions.cpp
     src/arch/Pipeline.cpp
     src/arch/Cache.cpp
     src/arch/BranchPredictor.cpp
@@ -74,6 +78,12 @@ if(BUILD_TESTS)
     target_link_libraries(unit_tests PRIVATE project_warnings)
     
     add_test(NAME unit_tests COMMAND unit_tests)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_executable(cache_trace_test tests/cache_trace.cpp src/arch/Cache.cpp)
+    target_link_libraries(cache_trace_test PRIVATE project_warnings)
+    add_test(NAME cache_differential
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cache_differential.py
+                $<TARGET_FILE:cache_trace_test>)
     
     add_test(NAME integration_matmul_32kb
         COMMAND cpu-sim --workload matmul --matmul-n 2 --cache-size 32768 --json)
@@ -83,12 +93,17 @@ if(BUILD_TESTS)
         COMMAND cpu-sim --workload branch --branch-count 3 --bp-accuracy 0 --json)
     set_tests_properties(integration_branch PROPERTIES
         PASS_REGULAR_EXPRESSION "\"instructions_retired\": 6")
+    add_test(NAME integration_branch_flush
+        COMMAND cpu-sim --workload branch --branch-count 8 --branch-pattern alternating
+                        --bp-predictor static --front-end-flush --json)
+    set_tests_properties(integration_branch_flush PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"ipc_model\": \"with_front_end_flush\"")
     add_test(NAME integration_config
-        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/tests/conv1d_config.json)
+        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/conv1d_config.json)
     set_tests_properties(integration_config PROPERTIES
         PASS_REGULAR_EXPRESSION "\"instructions_retired\": 24")
     add_test(NAME integration_escaped_config
-        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_escaped_valid.json)
+        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/config_escaped_valid.json)
     set_tests_properties(integration_escaped_config PROPERTIES
         PASS_REGULAR_EXPRESSION "\"instructions_retired\": 32")
     add_test(NAME integration_instruction_budget
@@ -96,33 +111,33 @@ if(BUILD_TESTS)
     set_tests_properties(integration_instruction_budget PROPERTIES
         PASS_REGULAR_EXPRESSION "\"truncated\": true")
     add_test(NAME integration_budget_config
-        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_budget.json)
+        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/config_budget.json)
     set_tests_properties(integration_budget_config PROPERTIES
         PASS_REGULAR_EXPRESSION "\"truncated\": true")
     foreach(case bad_escape bad_surrogate truncated duplicate)
         add_test(NAME reject_config_${case}
             COMMAND ${CMAKE_COMMAND}
                 -DCPU_SIM_EXE=$<TARGET_FILE:cpu-sim>
-                -DTEST_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/config_${case}.json
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_rejected_config.cmake)
+                -DTEST_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/config_${case}.json
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/check_rejected_config.cmake)
     endforeach()
     add_test(NAME reject_pipeline_cycle_limit
         COMMAND ${CMAKE_COMMAND}
             -DCPU_SIM_EXE=$<TARGET_FILE:cpu-sim>
-            -DTEST_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/config_pipeline_cycle_limit.json
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_pipeline_cycle_limit.cmake)
+            -DTEST_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/config_pipeline_cycle_limit.json
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/check_pipeline_cycle_limit.cmake)
     add_test(NAME reject_large_config
         COMMAND ${CMAKE_COMMAND}
             -DCPU_SIM_EXE=$<TARGET_FILE:cpu-sim>
             -DTEST_CONFIG_PATH=${CMAKE_CURRENT_BINARY_DIR}/large_config.json
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/reject_large_config.cmake)
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/reject_large_config.cmake)
     add_test(NAME unicode_config_cases
         COMMAND ${CMAKE_COMMAND}
             -DCPU_SIM_EXE=$<TARGET_FILE:cpu-sim>
             -DTEST_CONFIG_PATH=${CMAKE_CURRENT_BINARY_DIR}/unicode_config.json
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_unicode_config.cmake)
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/check_unicode_config.cmake)
     add_test(NAME reject_invalid_config
-        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/tests/invalid_config.json)
+        COMMAND cpu-sim --config ${CMAKE_CURRENT_SOURCE_DIR}/src/config/tests/invalid_config.json)
     set_tests_properties(reject_invalid_config PROPERTIES WILL_FAIL TRUE)
     add_test(NAME reject_width_nine COMMAND cpu-sim --issue-width 9)
     set_tests_properties(reject_width_nine PROPERTIES WILL_FAIL TRUE)
@@ -137,6 +152,19 @@ if(BUILD_TESTS)
     add_test(NAME reject_overflowing_cache_geometry
         COMMAND cpu-sim --cache-size 128 --cache-line-size 2147483648 --cache-assoc 2)
     set_tests_properties(reject_overflowing_cache_geometry PROPERTIES WILL_FAIL TRUE)
+endif()
+
+if(BUILD_FUZZER)
+    add_executable(config_fuzzer src/config/fuzz_config.cpp src/config/ConfigJson.cpp src/config/BranchOptions.cpp)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+        target_compile_options(config_fuzzer PRIVATE /fsanitize=fuzzer /fsanitize=address /Zi)
+        target_link_options(config_fuzzer PRIVATE /DEBUG /INCREMENTAL:NO)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" AND NOT MSVC)
+        target_compile_options(config_fuzzer PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g)
+        target_link_options(config_fuzzer PRIVATE -fsanitize=fuzzer,address,undefined)
+    else()
+        message(FATAL_ERROR "BUILD_FUZZER requires MSVC or Clang with libFuzzer and the GNU-style driver")
+    endif()
 endif()
 
 # Installation

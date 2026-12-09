@@ -2,7 +2,6 @@
 #pragma once
 #include "Workload.h"
 #include <cstdint>
-#include <vector>
 
 namespace workload
 {
@@ -33,9 +32,6 @@ class MatMulWorkload : public Workload
     arch::Instruction next() const override;
     void reset() override;
 
-    // Legacy interface
-    std::vector<arch::Instruction> instructions() const override;
-
   private:
     uint32_t N_;
     uint64_t total_instructions_;
@@ -48,9 +44,6 @@ class MatMulWorkload : public Workload
     static constexpr uint64_t MATRIX_B_BASE = 0x20000000;
     static constexpr uint64_t MATRIX_C_BASE = 0x30000000;
     static constexpr uint32_t ELEM_SIZE = 4;
-
-    mutable std::vector<arch::Instruction> cached_instructions_;
-    mutable bool cache_valid_ = false;
 
     void advance_state() const;
 };

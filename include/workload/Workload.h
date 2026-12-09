@@ -1,6 +1,5 @@
 // include/workload/Workload.h
 #pragma once
-#include <vector>
 #include "arch/Instruction.h"
 
 namespace workload
@@ -29,14 +28,6 @@ class Workload
      * @return Next instruction (undefined if has_next() is false)
      */
     virtual arch::Instruction next() const = 0;
-
-    /**
-     * @brief Get all instructions as a vector (legacy interface).
-     * @note Materializes entire instruction stream in memory.
-     *       Use streaming interface (has_next/next) for large workloads.
-     * @return Vector of all instructions
-     */
-    virtual std::vector<arch::Instruction> instructions() const { return {}; }
 
     /**
      * @brief Reset workload to initial state for re-running.

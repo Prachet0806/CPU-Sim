@@ -32,7 +32,7 @@ class Cache : public CacheInterface
     /**
      * @brief Construct cache with given configuration.
      * @param cfg Cache configuration
-     * @throws std::invalid_argument if configuration is invalid (via assert)
+     * @throws std::invalid_argument if configuration is invalid
      */
     explicit Cache(const CacheConfig& cfg);
 
@@ -47,10 +47,7 @@ class Cache : public CacheInterface
      * @param address Memory address to access
      * @return Latency in cycles (hit_latency on hit, miss_latency on miss)
      */
-    uint32_t access(uint64_t address);
-
-    uint32_t hit_latency() const { return config_.hit_latency; }
-    uint32_t miss_latency() const { return config_.miss_latency; }
+    uint32_t access(uint64_t address) override;
 
     // Expose cache statistics
     uint64_t get_hits() const { return hits_; }

@@ -2,26 +2,32 @@
 #pragma once
 #include <cstdint>
 #include <random>
+#include <array>
 #include "arch/Pipeline.h"
 
 namespace arch
 {
+
+enum class PredictorKind
+{
+    PROBABILISTIC,
+    STATIC_TAKEN,
+    BIMODAL,
+    GSHARE
+};
 
 /**
  * @brief Configuration parameters for the branch predictor.
  */
 struct BranchPredictorConfig
 {
-    float accuracy;                     ///< Prediction accuracy (0.0 to 1.0)
-    uint32_t mispredict_penalty_cycles; ///< Penalty in cycles on misprediction
+    float accuracy = 0.0f;                  ///< Prediction accuracy (0.0 to 1.0)
+    uint32_t mispredict_penalty_cycles = 0; ///< Penalty in cycles on misprediction
+    PredictorKind kind = PredictorKind::PROBABILISTIC;
 };
 
 /**
- * @brief Probabilistic branch predictor.
- *
- * Models a branch predictor with configurable accuracy using a random number
- * generator with fixed seed for deterministic replay. On each prediction,
- * generates a random number and compares against accuracy threshold.
+ * @brief Direction predictors and legacy seeded accuracy model.
  */
 class BranchPredictor : public BranchPredictorInterface
 {
@@ -43,30 +49,20 @@ class BranchPredictor : public BranchPredictorInterface
      * @param pc Program counter of the branch instruction
      * @return Penalty cycles (0 if correct, mispredict_penalty_cycles if mispredicted)
      */
-    uint32_t predict(uint64_t pc);
-    bool last_mispredicted() const { return last_mispredicted_; }
+    uint32_t predict(uint64_t pc) override;
+    std::optional<BranchDirection> predict_direction(uint64_t pc) const override;
+    BranchResolution resolve(uint64_t pc, bool taken, std::optional<BranchDirection> prediction) override;
     uint64_t total_predictions() const { return total_predictions_; }
     uint64_t mispredictions() const { return mispredictions_; }
 
-    /**
-     * @brief Force every prediction to mispredict (test hook).
-     * @param force When true, every call to predict() returns the mispredict penalty.
-     */
-    void set_force_mispredict(bool force);
-
-    /**
-     * @brief Force every prediction to hit (test hook).
-     * @param force When true, every call to predict() returns 0 penalty.
-     */
-    void set_force_hit(bool force);
-
   private:
+    static constexpr size_t table_size_ = 256;
+    std::array<uint8_t, table_size_> counters_;
+    size_t history_ = 0;
+    BranchResolution record(bool mispredicted);
     BranchPredictorConfig config_;
     uint64_t total_predictions_ = 0;
     uint64_t mispredictions_ = 0;
-    bool force_mispredict_ = false;
-    bool force_hit_ = false;
-    bool last_mispredicted_ = false;
     std::mt19937 rng_;
     std::uniform_real_distribution<float> dist_;
 };

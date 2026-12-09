@@ -29,12 +29,7 @@ Cache::Cache(const CacheConfig& cfg) : config_(cfg)
         throw std::invalid_argument("Invalid cache configuration");
     }
 
-    uint32_t num_lines = cfg.size_bytes / cfg.line_size;
-    uint32_t num_sets = num_lines / cfg.associativity;
-    if (!power_of_two(num_sets))
-    {
-        throw std::invalid_argument("Cache set count must be a power of two");
-    }
+    const uint32_t num_lines = cfg.size_bytes / cfg.line_size;
 
     tags_.resize(num_lines, 0);
     valid_bits_.resize(num_lines, false);
@@ -47,7 +42,7 @@ uint32_t Cache::access(uint64_t address)
     uint32_t num_sets = (config_.size_bytes / config_.line_size) / config_.associativity;
     uint32_t index_bits = log2_exact(num_sets);
 
-    uint64_t index_mask = (index_bits >= 64) ? ~0ULL : ((1ULL << index_bits) - 1);
+    const uint64_t index_mask = num_sets - 1;
     uint64_t set_index = (address >> offset_bits) & index_mask;
     uint64_t tag = address >> (offset_bits + index_bits);
 

@@ -1,6 +1,5 @@
 // src/workload/MatMulWorkload.cpp
 #include "workload/MatMulWorkload.h"
-#include <cstddef>
 #include <stdexcept>
 
 namespace workload
@@ -127,34 +126,6 @@ void MatMulWorkload::reset()
     j_ = 0;
     k_ = 0;
     state_ = State::LOAD_C;
-    cache_valid_ = false;
-}
-
-std::vector<arch::Instruction> MatMulWorkload::instructions() const
-{
-    std::vector<arch::Instruction> result;
-    result.reserve(static_cast<size_t>(total_instructions_));
-
-    // Save current state
-    uint32_t save_i = i_, save_j = j_, save_k = k_;
-    State save_state = state_;
-    uint64_t save_current = current_instruction_;
-
-    // Reset and generate all
-    const_cast<MatMulWorkload*>(this)->reset();
-    while (has_next())
-    {
-        result.push_back(next());
-    }
-
-    // Restore state
-    const_cast<MatMulWorkload*>(this)->i_ = save_i;
-    const_cast<MatMulWorkload*>(this)->j_ = save_j;
-    const_cast<MatMulWorkload*>(this)->k_ = save_k;
-    const_cast<MatMulWorkload*>(this)->state_ = save_state;
-    const_cast<MatMulWorkload*>(this)->current_instruction_ = save_current;
-
-    return result;
 }
 
 } // namespace workload

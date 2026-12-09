@@ -2,10 +2,17 @@
 #pragma once
 #include "Workload.h"
 #include <cstdint>
-#include <vector>
 
 namespace workload
 {
+
+enum class BranchPattern
+{
+    LOOP,
+    ALTERNATING,
+    CORRELATED,
+    RANDOM
+};
 
 /**
  * @brief Branch-heavy workload for exercising branch prediction.
@@ -14,9 +21,7 @@ namespace workload
  * branch predictor, abstract misprediction penalty, and branch statistics
  * can be exercised and measured. The instruction stream does not redirect.
  *
- * Memory layout:
- * - Instructions are purely synthetic; BRANCH instructions carry a dummy
- *   memory address (ignored by the pipeline).
+ * Branch instructions carry a recurring static PC and a synthetic outcome.
  */
 class BranchWorkload : public Workload
 {
@@ -26,25 +31,18 @@ class BranchWorkload : public Workload
      * @param branch_count Number of BRANCH instructions to emit (each paired
      *                     with a preceding ALU instruction)
      */
-    explicit BranchWorkload(uint64_t branch_count);
+    explicit BranchWorkload(uint64_t branch_count, BranchPattern pattern = BranchPattern::LOOP);
 
     bool has_next() const override;
     arch::Instruction next() const override;
     void reset() override;
 
-    // Legacy interface
-    std::vector<arch::Instruction> instructions() const override;
-
   private:
-    uint64_t branch_count_;
+    BranchPattern pattern_;
     uint64_t total_instructions_;
-    mutable uint64_t current_instruction_;
-    mutable bool branch_turn_; // true => next is BRANCH, false => ALU
+    mutable uint64_t current_instruction_ = 0;
 
-    mutable std::vector<arch::Instruction> cached_instructions_;
-    mutable bool cache_valid_ = false;
-
-    void advance_state() const;
+    arch::Instruction instruction_at(uint64_t index) const;
 };
 
 } // namespace workload

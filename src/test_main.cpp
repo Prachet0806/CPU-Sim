@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -38,8 +39,6 @@ class CountingCache : public arch::CacheInterface
         start_cycles.push_back(current_cycle);
         return latency_;
     }
-    uint32_t hit_latency() const override { return 1; }
-    uint32_t miss_latency() const override { return latency_; }
     void new_cycle(uint32_t cycle = 0)
     {
         this_cycle = 0;
@@ -104,6 +103,68 @@ void test_cache()
         rejected = true;
     }
     CHECK(rejected);
+}
+
+void test_hand_computed_cache_traces()
+{
+    const auto trace =
+        [](arch::CacheConfig config, const std::vector<uint64_t>& addresses, const std::string& outcomes, uint64_t hits)
+    {
+        arch::Cache cache(config);
+        CHECK(addresses.size() == outcomes.size());
+        for (size_t i = 0; i < addresses.size(); ++i)
+        {
+            CHECK(cache.access(addresses[i]) == (outcomes[i] == 'H' ? config.hit_latency : config.miss_latency));
+        }
+        CHECK(cache.get_hits() == hits);
+        CHECK(cache.get_misses() == addresses.size() - hits);
+        CHECK(cache.get_accesses() == addresses.size());
+    };
+
+    // Both sides of a line boundary, including the last byte in a line.
+    trace({32, 16, 1, 2, 9}, {0, 15, 16, 31, 1, 32}, "MHMHHM", 3);
+    // Set 0 conflicts; the line in set 1 survives.
+    trace({32, 16, 1, 2, 9}, {0, 16, 32, 16, 0, 32}, "MMMHMM", 1);
+    // Refresh A before bringing in C; B is the victim.
+    trace({32, 16, 2, 2, 9}, {0, 16, 0, 32, 0, 16}, "MMHMHM", 2);
+    // Touching the current MRU twice leaves the other ranks unchanged.
+    trace({64, 16, 4, 2, 9}, {0, 16, 32, 48, 48, 49, 64, 16, 0}, "MMMMHHMHM", 3);
+    // Promote an interior rank in a full set, then evict the two oldest lines.
+    trace({64, 16, 4, 2, 9}, {0, 16, 32, 48, 16, 64, 80, 16, 32}, "MMMMHMMHM", 2);
+    // An access to set 1 cannot refresh or evict any way in set 0.
+    trace({64, 16, 2, 2, 9}, {0, 32, 16, 48, 0, 80, 64, 0, 32}, "MMMMHMMHM", 2);
+    // High tag bits distinguish these lines even though both select set 0.
+    trace({32, 16, 1, 2, 9}, {0, 1ULL << 63, (1ULL << 63) + 15, 0, 15}, "MMHMH", 2);
+}
+
+void test_hand_derived_pipeline_cycles()
+{
+    using arch::InstrType;
+    const auto run = [](std::vector<arch::Instruction> instructions, uint32_t width)
+    {
+        const auto count = instructions.size();
+        SequenceWorkload workload(std::move(instructions));
+        arch::Pipeline pipeline({5, width});
+        arch::Cache cache({64, 16, 2, 2, 5});
+        arch::BranchPredictor predictor({1.0f, 7});
+        sim::Simulator simulator(pipeline, cache, predictor);
+        const auto stats = simulator.run(workload);
+        CHECK(stats.instructions == count);
+        return stats;
+    };
+    // Three issue groups at width 2, plus four cycles to drain.
+    CHECK(run(std::vector<arch::Instruction>(5, {InstrType::ALU, 0, 0}), 2).cycles == 7);
+    // Execute occupies cycles 3 through 6, then Memory and Writeback.
+    CHECK(run({{InstrType::ALU, 3, 0}}, 1).cycles == 8);
+    // Miss occupies Memory in cycles 4-8. Same-line hit uses cycles 9-10.
+    const auto loads = run({{InstrType::LOAD, 0, 0}, {InstrType::LOAD, 0, 15}}, 2);
+    CHECK(loads.cycles == 11);
+    CHECK(loads.cache_hits == 1 && loads.cache_misses == 1);
+    // Same-address load waits for the store to retire in cycle 9, then enters
+    // Memory in cycle 10, completes in 11, and retires in 12.
+    const auto raw = run({{InstrType::STORE, 0, 0}, {InstrType::LOAD, 0, 0}}, 2);
+    CHECK(raw.cycles == 12);
+    CHECK(raw.raw_hazard_stalls == 6);
 }
 
 void test_pipeline_admission_and_port()
@@ -299,9 +360,7 @@ sim::SimStats run_workload(workload::Workload& workload, uint32_t width, bool mi
 {
     arch::Pipeline pipeline({5, width});
     arch::Cache cache({1024, 64, 1, 1, 10});
-    arch::BranchPredictor predictor({1.0f, penalty});
-    if (mispredict)
-        predictor.set_force_mispredict(true);
+    arch::BranchPredictor predictor({mispredict ? 0.0f : 1.0f, penalty});
     sim::Simulator simulator(pipeline, cache, predictor);
     return simulator.run(workload, limit);
 }
@@ -414,15 +473,91 @@ void test_branch_predictor_endpoints()
     arch::BranchPredictor always_correct({1.0f, 7});
     for (uint64_t pc = 0; pc < 1000; ++pc)
     {
-        CHECK(never_correct.predict(pc) == 7);
-        CHECK(never_correct.last_mispredicted());
-        CHECK(always_correct.predict(pc) == 0);
-        CHECK(!always_correct.last_mispredicted());
+        const auto miss = never_correct.resolve(pc, false, std::nullopt);
+        const auto hit = always_correct.resolve(pc, false, std::nullopt);
+        CHECK(miss.mispredicted && miss.penalty == 7);
+        CHECK(!hit.mispredicted && hit.penalty == 0);
     }
     CHECK(never_correct.total_predictions() == 1000);
     CHECK(never_correct.mispredictions() == 1000);
     CHECK(always_correct.total_predictions() == 1000);
     CHECK(always_correct.mispredictions() == 0);
+}
+
+void test_direction_predictors()
+{
+    using arch::PredictorKind;
+    arch::BranchPredictor static_taken({0.0f, 7, PredictorKind::STATIC_TAKEN});
+    const auto static_prediction = static_taken.predict_direction(0);
+    CHECK(static_prediction && static_prediction->taken);
+    CHECK(static_taken.resolve(0, true, static_prediction).penalty == 0);
+    CHECK(static_taken.resolve(0, false, static_prediction).penalty == 7);
+    CHECK(static_taken.total_predictions() == 2 && static_taken.mispredictions() == 1);
+
+    arch::BranchPredictor bimodal({0.0f, 7, PredictorKind::BIMODAL});
+    const std::string outcomes = "TTTTNNNNN";
+    const std::string predictions = "NTTTTTNNN";
+    for (size_t step = 0; step < outcomes.size(); ++step)
+    {
+        const auto prediction = bimodal.predict_direction(4);
+        CHECK(prediction && prediction->taken == (predictions[step] == 'T'));
+        const auto result = bimodal.resolve(4, outcomes[step] == 'T', prediction);
+        CHECK(result.mispredicted == (predictions[step] != outcomes[step]));
+    }
+    CHECK(bimodal.mispredictions() == 3);
+    CHECK(bimodal.predict_direction(8)->index == 2);
+    CHECK(!bimodal.predict_direction(8)->taken);
+
+    arch::BranchPredictor gshare({0.0f, 7, PredictorKind::GSHARE});
+    const auto first = gshare.predict_direction(0);
+    const auto in_flight = gshare.predict_direction(4);
+    CHECK(first && first->index == 0 && !first->taken);
+    CHECK(in_flight && in_flight->index == 1 && !in_flight->taken);
+    CHECK(gshare.resolve(0, true, first).mispredicted);
+    CHECK(gshare.predict_direction(4)->index == 0);
+    CHECK(gshare.predict_direction(4)->taken);
+    CHECK(gshare.resolve(4, true, in_flight).mispredicted);
+    // History is 0b11. PC index 2 XOR 3 selects the counter predicted before the first resolution.
+    CHECK(gshare.predict_direction(8)->index == 1);
+    CHECK(gshare.predict_direction(8)->taken);
+}
+
+void test_branch_front_end_flush()
+{
+    using arch::InstrType;
+    const auto run = [](std::vector<arch::Instruction> instructions, bool flush, uint32_t penalty, uint32_t width,
+                        uint64_t limit = UINT64_MAX)
+    {
+        SequenceWorkload workload(std::move(instructions));
+        arch::Pipeline pipeline({5, width, flush});
+        arch::Cache cache({64, 16, 2, 2, 5});
+        arch::BranchPredictor predictor({0.0f, penalty, arch::PredictorKind::STATIC_TAKEN});
+        sim::Simulator simulator(pipeline, cache, predictor);
+        return simulator.run(workload, limit);
+    };
+
+    const arch::Instruction miss{InstrType::BRANCH, 0, 0, false, 0x100};
+    const arch::Instruction hit{InstrType::BRANCH, 0, 0, true, 0x104};
+    const arch::Instruction alu{InstrType::ALU, 0, 0};
+    const arch::Instruction load{InstrType::LOAD, 0, 0};
+    const auto abstract = run({miss, alu}, false, 2, 2);
+    const auto flushed = run({miss, alu}, true, 2, 2);
+    CHECK(abstract.cycles == 7 && abstract.instructions == 2);
+    // Resolve in cycle 3, block fetch for cycles 4-5, replay the ALU in 6 and retire it in 10.
+    CHECK(flushed.cycles == 10 && flushed.instructions == 2);
+    CHECK(flushed.branch_predictions == 1 && flushed.branch_mispredicts == 1);
+    CHECK(run({miss, alu}, true, 0, 2).cycles == 8);
+    CHECK(run({hit, alu}, true, 2, 2).cycles == 5);
+    CHECK(run({miss}, true, 15, 2).cycles == 5);
+
+    const auto repeated = run({miss, miss, miss, miss}, true, 2, 4);
+    CHECK(repeated.cycles == 20 && repeated.instructions == 4);
+    CHECK(repeated.branch_predictions == 4 && repeated.branch_mispredicts == 4);
+
+    const auto limited = run({load, miss, load, hit, alu, alu}, true, 2, 2, 4);
+    CHECK(limited.instructions == 4);
+    CHECK(limited.cache_accesses == 2 && limited.cache_hits == 1 && limited.cache_misses == 1);
+    CHECK(limited.branch_predictions == 2 && limited.branch_mispredicts == 1);
 }
 
 void test_branch_workload_bounds()
@@ -502,8 +637,7 @@ void test_repeated_simulator_runs()
 {
     arch::Pipeline pipeline({5, 2});
     arch::Cache cache({1024, 64, 1, 1, 10});
-    arch::BranchPredictor predictor({1.0f, 3});
-    predictor.set_force_mispredict(true);
+    arch::BranchPredictor predictor({0.0f, 3});
     sim::Simulator simulator(pipeline, cache, predictor);
     SequenceWorkload workload({{arch::InstrType::LOAD, 0, 0x1000}, {arch::InstrType::BRANCH, 0, 0}});
     const auto first = simulator.run(workload);
@@ -581,6 +715,8 @@ void test_bounds()
 int main()
 {
     test_cache();
+    test_hand_computed_cache_traces();
+    test_hand_derived_pipeline_cycles();
     test_pipeline_admission_and_port();
     test_blocking_cache_and_exact_latency();
     test_cache_hit_miss_timing_and_flush();
@@ -591,6 +727,8 @@ int main()
     test_pipeline_cycle_limit();
     test_branch_penalty_and_zero_penalty_stats();
     test_branch_predictor_endpoints();
+    test_direction_predictors();
+    test_branch_front_end_flush();
     test_branch_workload_bounds();
     test_branch_penalty_preserves_pipeline();
     test_superscalar_throughput();

@@ -1,339 +1,156 @@
 # CPU Microarchitecture Simulator & AI Workload Profiler
 
-A pre-silicon, behavioral CPU performance simulator designed to analyze the interaction between **software algorithms** (specifically AI-style kernels) and **hardware microarchitecture** (Cache, Pipeline, Branch Prediction).
+![L1 cache misses by capacity for 64 × 64 MatMul](results/sensitivity_curve.png)
 
-**Status:** Active  
-**Language:** C++17  
-**Focus:** Computer Architecture · Systems Performance · Pre-Silicon Validation
+| L1 capacity (KiB) | L1 misses | Miss rate | Total cycles |
+|------------------:|----------:|----------:|-------------:|
+| 1 | 275,072 | 51.66% | 28,798,980 |
+| 2 | 270,976 | 50.89% | 28,405,764 |
+| 4 | 270,976 | 50.89% | 28,405,764 |
+| 8 | 270,848 | 50.87% | 28,393,476 |
+| 16 | 40,104 | 7.53% | 6,242,052 |
+| 32 | 768 | 0.14% | 2,465,796 |
+| 64 | 768 | 0.14% | 2,465,796 |
+| 128 | 768 | 0.14% | 2,465,796 |
+| 256 | 768 | 0.14% | 2,465,796 |
+| 512 | 768 | 0.14% | 2,465,796 |
+| 1024 | 768 | 0.14% | 2,465,796 |
 
----
+The simulator estimates cache, pipeline, and branch prediction costs for synthetic instruction traces. It omits ISA execution, wrong-path instructions, out-of-order execution, and RTL timing.
 
-## 📖 Project Overview
+The 64 × 64 MatMul sweep used a cold 8-way L1 with 64-byte lines, 4-cycle hits, 100-cycle misses, and issue width 1. Each run retired 794,624 instructions and made 532,480 cache accesses. Misses fell sharply at 16 KiB, then reached the 768 compulsory line fills at 32 KiB and stayed there through 1 MiB. The three matrices occupy 48 KiB in total, but the access order permits reuse at a smaller capacity. [Sweep CSV](results/cache_sensitivity.csv)
 
-This project is not an instruction set emulator (like QEMU) or a cycle-accurate RTL model.  
-Instead, it is a **behavioral simulator** that models the performance characteristics of a modern CPU.
+## Build and run
 
-The goal is to answer architectural trade-off questions, such as:
-
-* *How does L1 cache size impact the execution time of a matrix multiplication kernel?*
-* *What is the performance cost of branch misprediction in a deep pipeline?*
-* *How do memory access patterns in convolution layers drive cache eviction?*
-* *How does superscalar issue width affect throughput for memory-bound vs compute-bound workloads?*
-* *What is the impact of RAW data hazards on pipeline utilization?*
-
-This tool simulates the **hardware cost of software**, focusing on latency, stalls, and memory hierarchy effects rather than register-level correctness.
-
-### 🎯 Intended Audience
-
-* Systems / Platform Engineers
-* Pre-Silicon Software & Architecture Engineers
-* Performance Analysis & Tooling Engineers
-* Computer Architecture Students & Researchers
-
----
-
-## ⚙ Execution Model (Explicit Assumptions)
-
-The simulator models a simplified CPU with the following assumptions:
-
-* **In-order execution** with 5-stage pipeline (Fetch, Decode, Execute, Memory, Writeback)
-* **Configurable issue width** (1-8 instructions per cycle)
-* **Blocking L1 cache** with set-associative organization and LRU replacement; only one access can be outstanding, and its port stays occupied through the completion cycle
-* **Branch misprediction cost** added as an abstract cycle penalty to a fixed instruction stream
-* **Store-to-load address dependency** stalls
-* **Structural hazard** on single memory port
-
-The simulator is designed to study **performance trends and sensitivities**, not to produce cycle-accurate results.
-
-Each pipeline stage takes at least one cycle. A cache access started in cycle `t`
-with configured latency `L` completes at the end of cycle `t + L - 1` and can
-retire from Writeback in the next cycle. The next memory access can start in
-cycle `t + L`. Younger instructions cannot retire ahead of an older stalled
-load. Independent younger work may reach the Memory stage, but it cannot pass
-the stalled load.
-
-The `raw_hazard_stalls` and `structural_hazard_stalls` counters count blocked
-**instruction-cycle events**, not elapsed cycles. Each blocked instruction can
-add one event in a cycle, so several blocked instructions can add several events
-in the same cycle. These counters are not additive components of `total_cycles`.
-
----
-
-## ⚡ Key Features
-
-### 1. Pipeline Modeling
-
-* Models a **5-stage in-order pipeline** (Fetch → Decode → Execute → Memory → Writeback)
-* Captures pipeline stalls caused by:
-  * **Structural hazards** (busy pipeline stages, single memory port)
-  * **Data hazards** (RAW dependencies on memory addresses)
-* Adds a configurable branch-misprediction penalty to the reported cycle total
-* **Fixed five-stage pipeline** and configurable issue width (1-8)
-* Multiple instructions can advance per cycle where stage and port capacity permits
-
-### 2. Cache Hierarchy Modeling
-
-* **Set-associative L1 cache** with configurable parameters
-* Configurable: size, line size, associativity, hit/miss latency
-* Implements:
-  * **Bitwise address decoding** (tag / index / offset)
-  * **LRU replacement policy** with bounded per-set recency ranks
-  * **Deterministic behavior** for reproducible experiments
-* Enables sensitivity analysis to visualize:
-  * Temporal locality
-  * Spatial locality
-  * Capacity-driven cache thrashing ("cache cliff" behavior)
-  * Conflict misses in direct-mapped configurations
-
-### 3. Branch Prediction
-
-* Implements a **probabilistic branch predictor** with configurable accuracy
-* Models prediction accuracy (e.g., 95%) using a fixed-seed RNG for deterministic replay
-* Measures:
-  * Misprediction frequency
-  * Added penalty cycles
-* Branch prediction occurs when a branch enters **Fetch**. The penalty changes
-  the reported cycle total, but does not stall or flush the pipeline, discard
-  younger instructions, or redirect execution. Synthetic workloads have no
-  alternate branch path, so mispredictions preserve the generated stream.
-* **Note:** The bundled MatMul and Conv1D workloads do not emit branch instructions;
-  use `--workload branch` to exercise prediction and penalty accounting.
-
-### 4. AI-Representative Workloads
-
-The simulator includes synthetic workloads that represent common AI memory behaviors:
-
-* **GEMM / Matrix Multiplication**
-  * O(N³) access pattern with N×N matrices
-  * Stresses cache capacity and conflict behavior
-  * Highlights row-major vs column-major locality issues (column-strided B matrix access)
-  * Streaming instruction generation (O(1) memory)
-
-* **Conv1D (1D Convolution)**
-  * Sliding window access pattern
-  * High temporal reuse of kernel weights
-  * Models inference-style streaming behavior
-  * Streaming instruction generation (O(1) memory)
-
-* **Streaming Workload Interface**
-  * On-demand instruction generation via `has_next()`/`next()`
-  * Avoids materializing the entire stream; workload parameters and address ranges remain finite
-  * Legacy `instructions()` method retained for backward compatibility
-
----
-
-## 🏗 Code Architecture
-
-The codebase enforces a strict separation between **architecture models** (hardware) and **workload drivers** (software), mirroring real pre-silicon development workflows.
-
-```text
-cpu-sim/
-├── include/
-│   ├── arch/        # Hardware contracts (Pipeline, Cache, Branch Predictor)
-│   ├── sim/         # Simulator interface
-│   └── workload/    # Workload interfaces
-├── src/
-│   ├── arch/        # Microarchitecture implementations
-│   ├── sim/         # Main simulation loop
-│   └── workload/    # AI-style workload generators
-├── tools/
-│   └── validate_sensitivity.py  # Cache-size sweep & visualization
-├── src/test_main.cpp  # Self-contained architecture regression tests
-├── .github/workflows/  # CI configuration
-├── CMakeLists.txt   # Build configuration
-└── README.md
-```
-
----
-
-## 🚀 Quick Start
-
-### Build (CMake)
+Building requires a C++17 compiler and CMake 3.15 or newer. The test suite requires Python 3. Use `-DBUILD_TESTS=OFF` for a simulator-only build.
 
 ```bash
-# Configure
-cmake -B build -DBUILD_TESTS=ON
-
-# Build
+cmake -S . -B build -DBUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
-
-# Run tests
-ctest --test-dir build --output-on-failure -C Release
+cmake -E chdir build ctest --output-on-failure -C Release
 ```
 
-### Run a Simulation
+These commands use the Windows multi-config executable path. With a single-config generator on Linux or macOS, use `./build/cpu-sim`.
 
 ```bash
-# Run Matrix Multiplication with a 32KB L1 cache (default workload)
-./build/Release/cpu-sim.exe --cache-size 32768
-
-# Run with JSON output for scripting
-./build/Release/cpu-sim.exe --cache-size 32768 --json
-
-# Run Conv1D workload
+./build/Release/cpu-sim.exe --workload matmul --matmul-n 64 --cache-size 32768 --json
 ./build/Release/cpu-sim.exe --workload conv1d --conv1d-len 1000 --conv1d-kernel 3
-
-# Run with superscalar (2-issue) and progress reporting
-./build/Release/cpu-sim.exe --cache-size 32768 --issue-width 2 --progress
-
-# Stop admission after 100,000 instructions; fail if draining takes over 50 million pipeline cycles
-./build/Release/cpu-sim.exe --matmul-n 8192 --max-instructions 100000 --max-pipeline-cycles 50000000 --json
-
-# Load configuration from JSON file
-./build/Release/cpu-sim.exe --config tests/conv1d_config.json
+./build/Release/cpu-sim.exe --workload branch --branch-pattern correlated --bp-predictor gshare --front-end-flush --json
+./build/Release/cpu-sim.exe --config src/config/tests/conv1d_config.json
 ```
 
-### Configuration Options
+## Execution model
+
+- The five-stage pipeline advances and retires instructions in order. It supports 1–8 instructions per cycle and detects same-address store-to-load hazards.
+- The blocking L1 uses set-associative LRU and a single port. An access of latency `L` starting in cycle `t` occupies the port through `t + L - 1`. Its instruction can retire and the next access can start in `t + L`.
+- MatMul, Conv1D, and the synthetic branch workload stream instructions on demand. MatMul and Conv1D emit loads, stores, and ALU operations only.
+- The hazard counters count blocked instruction-cycle events. Several instructions can contribute events in the same elapsed cycle.
+
+## Branch prediction
+
+`static` always predicts taken. `bimodal` uses 256 two-bit saturating counters indexed by the static branch PC. `gshare` XORs the same PC index with eight bits of resolved global history. Both counter tables start weakly not taken. These predictors read direction in Fetch and train at Execute using the original lookup index. The default `probabilistic` predictor retains the configurable, seeded accuracy model.
+
+The loop pattern repeats seven taken outcomes followed by one exit. The alternating pattern flips the outcome at one static PC. In the correlated pattern, four recurring branch PCs emit `A, B, A, B` outcomes with reproducible pseudorandom A and B bits. The random pattern emits a reproducible pseudorandom bit at one static PC.
+
+The default mode adds the configured penalty to the reported cycle total. With `--front-end-flush`, an Execute-stage misprediction squashes younger in-flight instructions and pauses Fetch for the configured number of cycles while older instructions continue. The simulator then replays the squashed instructions in order from the original trace. The cycle limit includes recovery cycles through the final retirement.
+
+Accuracy below is measured over 10,000 branches per cell, issue width 1, and a 15-cycle penalty. Each run starts with a fresh predictor.
+
+### Abstract penalty (default)
+
+| Pattern | Static taken | 2-bit bimodal | Gshare |
+|---------|-------------:|--------------:|-------:|
+| Loop | 87.50% | 87.48% | 99.86% |
+| Alternating | 50.00% | 99.99% | 99.95% |
+| Correlated | 50.40% | 51.20% | 65.40% |
+| Random | 50.49% | 49.82% | 49.77% |
+
+### Front-end flush
+
+Recovery changes which outcomes have resolved by the time the next branch reaches Fetch.
+
+| Pattern | Static taken | 2-bit bimodal | Gshare |
+|---------|-------------:|--------------:|-------:|
+| Loop | 87.50% | 87.49% | 99.82% |
+| Alternating | 50.00% | 0.00% | 50.00% |
+| Correlated | 50.40% | 51.20% | 61.76% |
+| Random | 50.49% | 50.73% | 50.76% |
+
+For the alternating trace, bimodal sees the update from two branches earlier in the default pipeline, where it matches the current outcome. Flush recovery makes each misprediction's update visible to the next branch, leaving that counter oscillating between the two weak states.
+
+## Configuration
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--cache-size <bytes>` | L1 cache size (power of 2) | 32768 |
-| `--cache-line-size <bytes>` | Cache line size | 64 |
-| `--cache-assoc <ways>` | Associativity (power of 2) | 8 |
+| `--cache-size <bytes>` | L1 capacity, power of two | 32768 |
+| `--cache-line-size <bytes>` | Cache line size, power of two | 64 |
+| `--cache-assoc <ways>` | Associativity, power of two | 8 |
 | `--cache-hit-latency <cycles>` | Hit latency | 4 |
 | `--cache-miss-latency <cycles>` | Miss latency | 100 |
-| `--pipeline-stages <n>` | Pipeline stages (fixed at 5) | 5 |
-| `--issue-width <n>` | Issue width (1-8) | 1 |
-| `--bp-accuracy <0-1>` | Branch predictor accuracy | 0.95 |
-| `--bp-penalty <cycles>` | Misprediction penalty | 15 |
-| `--workload <matmul\|conv1d\|branch>` | Workload type | matmul |
-| `--matmul-n <n>` | Matrix dimension (1-8192) | 64 |
-| `--conv1d-len <n>` | Input length (1-67108864) | 1000 |
-| `--conv1d-kernel <n>` | Kernel size (1 to input length) | 3 |
+| `--pipeline-stages <n>` | Fixed pipeline depth | 5 |
+| `--issue-width <n>` | Issue width, 1–8 | 1 |
+| `--bp-predictor <kind>` | `probabilistic`, `static`, `bimodal`, or `gshare` | probabilistic |
+| `--bp-accuracy <0-1>` | Target accuracy for the probabilistic model | 0.95 |
+| `--bp-penalty <cycles>` | Abstract penalty or Fetch recovery delay | 15 |
+| `--front-end-flush` | Squash and replay after a branch misprediction | off |
+| `--workload <kind>` | `matmul`, `conv1d`, or `branch` | matmul |
+| `--matmul-n <n>` | Matrix dimension, 1–8192 | 64 |
+| `--conv1d-len <n>` | Input length, 1–67108864 | 1000 |
+| `--conv1d-kernel <n>` | Kernel size, 1 through input length | 3 |
 | `--branch-count <n>` | Branches in branch workload | 1000 |
-| `--max-instructions <n>` | Maximum instructions admitted; pipeline drains afterward | unlimited |
-| `--max-pipeline-cycles <n>` | Maximum pipeline steps; exceeding it fails the run | unlimited |
-| `--json` | JSON output | false |
-| `--progress` | Show progress | false |
-| `--progress-interval <n>` | Progress report interval | 1000000 |
-| `--config <file>` | Load JSON config file | - |
+| `--branch-pattern <pattern>` | `loop`, `alternating`, `correlated`, or `random` | loop |
+| `--max-instructions <n>` | Admission budget, followed by pipeline drain | unlimited |
+| `--max-pipeline-cycles <n>` | Maximum pipeline steps before the run fails | unlimited |
+| `--json` | Emit a JSON result | off |
+| `--progress` | Report progress on stderr | off |
+| `--progress-interval <n>` | Retired instruction count between progress reports | 1000000 |
+| `--config <file>` | Load a flat JSON configuration file | none |
 
-### JSON configuration
+The parser accepts flat JSON objects up to 1 MiB and rejects malformed JSON, duplicate keys, and unknown fields. It accepts keys such as `cache_size` and aliases such as `l1_cache_size`. Put CLI overrides after `--config` to apply them after the file. The branch options use `bp_predictor`, `branch_pattern`, and the boolean `front_end_flush`. [Example configuration](src/config/tests/conv1d_config.json)
 
-The config file is a flat JSON object. It accepts CLI-style names such as
-`cache_size` and `issue_width`, and result-style aliases such as
-`l1_cache_size` and `pipeline_issue_width`. Use `workload` or `workload_type`
-with `matmul`, `conv1d`, or `branch`. It also accepts `max_instructions` and
-`max_pipeline_cycles`.
-Configuration files are limited to 1 MiB. Invalid, duplicate, or unknown
-fields cause an error. See `tests/conv1d_config.json` for an example.
+In JSON results, `branch_accuracy` is the measured correct fraction, or `null` for a trace with zero branches. `ipc_model` is `effective_with_abstract_branch_penalty` by default and `with_front_end_flush` when recovery runs in the pipeline. An instruction-limited run reports its admitted prefix with `truncated` set to `true` if more work remains. Exceeding the pipeline-step budget exits with an error before emitting results.
 
-The `--json` result also contains measured fields such as `total_cycles` and
-`cache_misses`; it is a result document, not a configuration file. Its `ipc`
-field is **effective IPC**: branch penalties increase the reported cycle
-denominator without delaying pipeline instructions. The `ipc_model` field
-records this convention. `truncated: true` means the instruction budget
-stopped admission before the workload ended.
+## Verification and reproduction
 
-Large accepted inputs can take a long time despite constant-memory streaming.
-For example, `--matmul-n 8192` generates 1,649,401,659,392 instructions.
-Use `--max-instructions` to cap admission and `--max-pipeline-cycles` to cap
-pipeline work, including time spent draining a high-latency instruction. The
-cycle limit counts calls to the pipeline, not abstract branch penalty cycles.
-Reaching it exits with an error and produces no result JSON; increase the limit
-and rerun if needed. Results from an instruction-truncated successful run
-describe only the admitted prefix.
+The C++ tests assert seven hand-computed cache traces and four hand-derived pipeline schedules. The Python differential test compares every access and the final counters against an ordered-list LRU using 36 seeded traces across 1-, 2-, 4-, and 8-way caches. Each trace starts by filling every way. Predictor tests cover saturating counters, the gshare lookup index, and exact replay timing.
 
----
-
-## 🧪 Validation Strategy
-
-Validation is performed in two complementary layers:
-
-### 1. Unit Verification (Contract Testing)
-
-A self-contained test runner validates architectural invariants:
-
-* Re-accessing the same address produces a cache hit
-* Direct-mapped caches exhibit conflict misses
-* Branch misprediction penalties preserve instruction counts
-* Accepted instructions retire in order, even with a memory miss
-* Store-to-load hazards and the single memory port are enforced
-* Two independent misses cannot overlap, including the first miss's completion cycle
-* Hit and miss latency boundaries, sustained issue-width throughput, repeated runs, and branch penalties are checked
-* Invalid configuration values fail in Release builds
-* Malformed and oversized JSON configurations are rejected
-* A high-latency load stops promptly at the configured pipeline-cycle limit
-
-Tests are built by default. Set `-DBUILD_TESTS=OFF` only when deliberately
-building without the regression suite.
-
-`Simulator::run()` requires an empty pipeline, returns fresh statistics for
-each invocation, and drains the pipeline before returning. A reused cache
-stays warm, and a reused branch predictor continues from its current random
-state. Reset a workload explicitly to replay it. `Pipeline::flush()` manually
-discards in-flight instructions and clears an outstanding memory access. It
-does not reset lifetime stall-event counters or the cache and predictor. Branch
-mispredictions never call `flush()`.
-If the C++ API throws because its pipeline-cycle limit was reached, in-flight
-instructions remain in the pipeline. Call `Pipeline::flush()` and reset the
-workload before retrying.
-
-Run with: `cmake -B build -DBUILD_TESTS=ON && cmake --build build --config Release && ctest --test-dir build --output-on-failure -C Release`
-
-### 2. Behavioral Validation (Sensitivity Analysis)
-
-The simulator is validated by sweeping L1 cache sizes and observing miss-rate trends for a fixed workload.
-
-For a **64×64 Matrix Multiplication** (~49KB working set):
-
-* The sweep records the miss count for each cache size
-* Trends can reveal capacity and mapping effects, but do not by themselves
-  establish cycle accuracy or agreement with a physical CPU
-
-Validation is automated using:
+### Reproduce the results
 
 ```bash
-python3 tools/validate_sensitivity.py --exe build/Release/cpu-sim.exe
+python -m pip install -r tools/requirements.txt
+python tools/validate_sensitivity.py --exe build/Release/cpu-sim.exe
+python tools/compare_predictors.py build/Release/cpu-sim.exe
+python tools/compare_predictors.py build/Release/cpu-sim.exe --front-end-flush
 ```
 
-On Linux or macOS, use `--exe build/cpu-sim`. Plotting requires Matplotlib
-and writes `sensitivity_curve.png` by default; use `--output` to choose a path.
-Use `--no-plot` to run the numeric sweep without Matplotlib.
-Install the plotting dependency with `python3 -m pip install -r tools/requirements.txt`.
+The cache sweep writes `results/cache_sensitivity.csv` and `results/sensitivity_curve.png`. Use `--no-plot` to generate the CSV without Matplotlib. On Linux or macOS, use `build/cpu-sim` in the commands above.
 
-*Validation focuses on qualitative correctness (trends and cliffs) rather than absolute cycle accuracy.*
+### Fuzz the configuration parser
 
----
+The CLI, JSON parser, and config fixtures live under `src/config/`. The hand-written parser rejects duplicate keys and preserves exact integer tokens for validation. The libFuzzer harness calls the production parser and field mapping in memory. Copy the checked-in fixtures into a writable corpus so libFuzzer can save generated inputs there.
 
-## 🧠 Design Rationale: Why This Matters
+With Clang on Linux or macOS, use a toolchain with the libFuzzer runtime.
 
-### The AI–Architecture Gap
+```bash
+cmake -S . -B build/fuzz -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_FUZZER=ON
+cmake --build build/fuzz --target config_fuzzer
+mkdir -p build/fuzz/corpus
+cp src/config/tests/*.json build/fuzz/corpus/
+./build/fuzz/config_fuzzer -runs=10000 -max_len=4096 -seed=2026 build/fuzz/corpus
+```
 
-Modern AI workloads are often **memory-bound**, not compute-bound.  
-This simulator demonstrates why large tensor operations can overwhelm general-purpose CPU caches, motivating specialized hardware such as NPUs and AI accelerators.
+With Visual Studio 2022 and the C++ AddressSanitizer component, run these commands from Developer PowerShell.
 
-### Pre-Silicon Mindset
+```powershell
+cmake -S . -B build/fuzz-msvc -G "Visual Studio 17 2022" -DBUILD_TESTS=OFF -DBUILD_FUZZER=ON
+cmake --build build/fuzz-msvc --config Release --target config_fuzzer
+New-Item -ItemType Directory -Force build/fuzz-msvc/corpus
+Copy-Item src/config/tests/*.json build/fuzz-msvc/corpus/
+./build/fuzz-msvc/Release/config_fuzzer.exe -runs=10000 -max_len=4096 -seed=2026 build/fuzz-msvc/corpus
+```
 
-In real hardware development:
+[LLVM libFuzzer documentation](https://llvm.org/docs/LibFuzzer.html) · [MSVC sanitizer options](https://learn.microsoft.com/en-us/cpp/build/reference/fsanitize?view=msvc-170)
 
-* Chips are expensive and slow to fabricate
-* Architectural decisions must be validated *before* silicon exists
+## Reusing the simulator in C++
 
-This project mirrors the **pre-silicon workflow**, where software models are used to evaluate trade-offs such as cache sizing, pipeline depth, branch behavior, and issue width long before hardware is built.
-
----
-
-## 🔮 Future Improvements
-
-* [ ] Add multi-level cache hierarchy (L2 / L3)
-* [x] Support superscalar execution (issue width > 1) - **Implemented**
-* [ ] Implement out-of-order execution (scoreboarding / Tomasulo)
-* [x] Add a branch-emitting workload to exercise branch prediction
-* [ ] Add I-cache modeling separate from D-cache
-* [ ] Support for trace-based workloads (external trace files)
-
----
-
-## 📌 Summary
-
-This project demonstrates:
-
-* Systems-level C++ design (RAII, modern C++17, clean architecture)
-* Hardware–software co-design thinking
-* Pre-silicon performance modeling
-* AI workload–driven architectural analysis
-* Streaming workload simulation for scalability
-* Self-contained regression tests and CI builds
-
-It is intended as a **performance exploration and validation tool**, not a functional CPU emulator.
+`Simulator::run()` starts with an empty pipeline and returns fresh statistics. Cache contents and predictor state persist across runs. Reset the workload to replay it. After a pipeline budget exception, call `Pipeline::flush()` to discard in-flight work and reset the workload before retrying.

@@ -17,6 +17,9 @@ Pipeline::Pipeline(const PipelineConfig& cfg) : config_(cfg)
 
 size_t Pipeline::available_fetch_slots() const
 {
+    if (fetch_recovery_cycles_ != 0 || !replay_.empty())
+        return 0;
+
     size_t free_slots = 0;
     for (size_t slot = 0; slot < config_.issue_width; ++slot)
     {
@@ -28,14 +31,14 @@ size_t Pipeline::available_fetch_slots() const
     return free_slots;
 }
 
-bool Pipeline::can_accept() const { return available_fetch_slots() != 0; }
-
 size_t Pipeline::push_instructions(const std::vector<Instruction>& instrs, const std::vector<uint64_t>& pcs)
 {
     if (instrs.size() != pcs.size() || instrs.size() > config_.issue_width)
     {
         throw std::invalid_argument("Invalid instruction bundle");
     }
+    if (fetch_recovery_cycles_ != 0 || !replay_.empty())
+        return 0;
 
     size_t accepted = 0;
     auto& fetch = stages_[static_cast<size_t>(PipelineStage::FETCH)];
@@ -50,14 +53,67 @@ size_t Pipeline::push_instructions(const std::vector<Instruction>& instrs, const
         entry.pc = pcs[accepted];
         entry.sequence = next_sequence_++;
         entry.valid = true;
-        if (entry.instr.type == InstrType::BRANCH && branch_predictor_)
-        {
-            entry.branch_penalty_cycles = branch_predictor_->predict(entry.pc);
-        }
+        start_fetch(entry);
         fetch[slot] = entry;
         ++accepted;
     }
     return accepted;
+}
+
+void Pipeline::start_fetch(PipelineInstruction& entry)
+{
+    if (entry.instr.type == InstrType::BRANCH && branch_predictor_)
+    {
+        entry.branch_direction = branch_predictor_->predict_direction(entry.pc);
+        if (!entry.branch_direction && !config_.front_end_flush)
+            entry.branch_penalty_cycles = branch_predictor_->predict(entry.pc);
+    }
+}
+
+void Pipeline::fetch_replay()
+{
+    if (fetch_recovery_cycles_ != 0)
+    {
+        --fetch_recovery_cycles_;
+        return;
+    }
+    if (replay_.empty())
+        return;
+
+    auto& fetch = stages_[static_cast<size_t>(PipelineStage::FETCH)];
+    size_t count = 0;
+    for (size_t slot = 0; slot < config_.issue_width && count < replay_.size(); ++slot)
+    {
+        if (!fetch[slot].valid)
+        {
+            fetch[slot] = replay_[count++];
+            start_fetch(fetch[slot]);
+        }
+    }
+    replay_.erase(replay_.begin(), replay_.begin() + static_cast<std::ptrdiff_t>(count));
+}
+
+void Pipeline::squash_younger(uint64_t sequence)
+{
+    // In-order advance keeps all younger instructions at Execute or earlier.
+    for (size_t stage = 0; stage <= static_cast<size_t>(PipelineStage::EXECUTE); ++stage)
+    {
+        for (auto& entry : stages_[stage])
+        {
+            if (entry.valid && entry.sequence > sequence)
+            {
+                PipelineInstruction saved{};
+                saved.instr = entry.instr;
+                saved.pc = entry.pc;
+                saved.sequence = entry.sequence;
+                saved.valid = true;
+                replay_.push_back(saved);
+                entry.valid = false;
+            }
+        }
+    }
+    std::sort(replay_.begin(), replay_.end(),
+              [](const auto& left, const auto& right) { return left.sequence < right.sequence; });
 }
 
 bool Pipeline::has_older_at_or_before(size_t stage_idx, uint64_t sequence) const
@@ -96,6 +152,8 @@ bool Pipeline::has_older_store(uint64_t sequence, uint64_t address) const
 uint32_t Pipeline::cycle()
 {
     branch_penalty_cycles_ = 0;
+    if (config_.front_end_flush)
+        fetch_replay();
     uint32_t retired = 0;
 
     // A younger instruction may reach writeback, but cannot retire first.
@@ -154,7 +212,8 @@ uint32_t Pipeline::cycle()
             switch (static_cast<PipelineStage>(stage_index))
             {
             case PipelineStage::FETCH:
-                if (entry.instr.type == InstrType::BRANCH && !entry.branch_penalty_applied)
+                if (!config_.front_end_flush && entry.instr.type == InstrType::BRANCH && !entry.branch_direction &&
+                    !entry.branch_penalty_applied)
                 {
                     branch_penalty_cycles_ += entry.branch_penalty_cycles;
                     entry.branch_penalty_applied = true;
@@ -167,6 +226,19 @@ uint32_t Pipeline::cycle()
             case PipelineStage::EXECUTE:
                 if (entry.cycles_in_stage >= 1ULL + entry.instr.latency)
                 {
+                    if (entry.instr.type == InstrType::BRANCH && branch_predictor_ && !entry.branch_penalty_applied)
+                    {
+                        const auto result =
+                            branch_predictor_->resolve(entry.pc, entry.instr.branch_taken, entry.branch_direction);
+                        entry.branch_penalty_applied = true;
+                        if (config_.front_end_flush && result.mispredicted)
+                        {
+                            fetch_recovery_cycles_ = result.penalty;
+                            squash_younger(entry.sequence);
+                        }
+                        else if (!config_.front_end_flush)
+                            branch_penalty_cycles_ += result.penalty;
+                    }
                     advance_instruction(stage, slot);
                 }
                 break;
@@ -264,10 +336,14 @@ void Pipeline::flush()
     next_retire_sequence_ = next_sequence_;
     branch_penalty_cycles_ = 0;
     active_memory_sequence_.reset();
+    replay_.clear();
+    fetch_recovery_cycles_ = 0;
 }
 
 bool Pipeline::empty() const
 {
+    if (!replay_.empty())
+        return false;
     for (const auto& stage : stages_)
     {
         for (size_t slot = 0; slot < config_.issue_width; ++slot)
