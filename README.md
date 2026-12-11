@@ -1,5 +1,9 @@
 # CPU Microarchitecture Simulator & AI Workload Profiler
 
+[![CI](https://github.com/Prachet0806/CPU-Sim/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/Prachet0806/CPU-Sim/actions/workflows/ci.yml)
+
+This simulator measures how cache capacity, issue width, and branch prediction affect the cycle cost of synthetic workloads.
+
 ![L1 cache misses by capacity for 64 × 64 MatMul](results/sensitivity_curve.png)
 
 | L1 capacity (KiB) | L1 misses | Miss rate | Total cycles |
@@ -16,7 +20,7 @@
 | 512 | 768 | 0.14% | 2,465,796 |
 | 1024 | 768 | 0.14% | 2,465,796 |
 
-The simulator estimates cache, pipeline, and branch prediction costs for synthetic instruction traces. It omits ISA execution, wrong-path instructions, out-of-order execution, and RTL timing.
+The model omits ISA execution, wrong-path instructions, out-of-order execution, and RTL timing.
 
 The 64 × 64 MatMul sweep used a cold 8-way L1 with 64-byte lines, 4-cycle hits, 100-cycle misses, and issue width 1. Each run retired 794,624 instructions and made 532,480 cache accesses. Misses fell sharply at 16 KiB, then reached the 768 compulsory line fills at 32 KiB and stayed there through 1 MiB. The three matrices occupy 48 KiB in total, but the access order permits reuse at a smaller capacity. [Sweep CSV](results/cache_sensitivity.csv)
 

@@ -39,3 +39,26 @@ jobs:
         run: cppcheck --enable=warning,performance,portability --error-exitcode=1 --std=c++17 --suppress=missingIncludeSystem -I include src/
       - name: Run clang-format check
         run: find include src -type f \( -name '*.h' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang and sanitizer runtimes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-rt-dev
+      - name: Build config parser fuzzer
+        run: |
+          cmake -S . -B build/fuzz -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_FUZZER=ON
+          cmake --build build/fuzz --target config_fuzzer --parallel
+      - name: Fuzz the config parser
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          mkdir -p build/fuzz/corpus
+          cp src/config/tests/*.json build/fuzz/corpus/
+          ./build/fuzz/config_fuzzer -runs=10000 -max_total_time=15 -timeout=2 \
+            -max_len=4096 -seed=2026 -artifact_prefix=build/fuzz/ build/fuzz/corpus
